@@ -1,0 +1,61 @@
+# Runs the flat bot on GitHub's servers every 30 minutes, so no computer has to stay awake.
+# Installed by ../cloud-deploy.sh as .github/workflows/flat-bot.yml on the "bot" branch of the
+# map repo. Branches there: bot (this code and the search settings), main (the map page),
+# state (what has already been seen), marks (shortlist, written by the map page).
+name: Flat bot
+on:
+  schedule:
+    - cron: '11,41 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_notify:
+        description: Only send a test Telegram message (no search)
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: flat-bot
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Restore what has already been seen
+        run: |
+          rc=0
+          git ls-remote --exit-code --heads origin state >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git fetch -q --depth=1 origin state
+            git show FETCH_HEAD:seen.json > seen.json
+            git show FETCH_HEAD:status.json > status.json 2>/dev/null || rm -f status.json
+          elif [ "$rc" -ne 2 ]; then
+            echo "Could not reach the repo to restore state"; exit 1
+          fi
+      - name: Search and alert
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TZ: Europe/London
+        run: node bot.mjs ${{ inputs.test_notify && '--test-notify' || '' }}
+      - name: Save what has been seen
+        if: ${{ !inputs.test_notify }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f seen.json ] || exit 0
+          mkdir -p "$RUNNER_TEMP/state"
+          cp seen.json "$RUNNER_TEMP/state/"
+          [ -f status.json ] && cp status.json "$RUNNER_TEMP/state/"
+          cd "$RUNNER_TEMP/state"
+          git init -q -b state
+          git add -A
+          git -c user.name="Flat bot" -c user.email="flat-bot@users.noreply.github.com" commit -q -m "State after check"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" state
